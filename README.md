@@ -30,6 +30,18 @@ Look up by URL:
 dvdcompare --url "https://www.dvdcompare.net/comparisons/film.php?fid=66397"
 ```
 
+### Transport fallback
+
+The client prefers HTTPS. If the official DVDCompare host has a transport
+failure or returns a server error, the request is retried once over HTTP and
+the recovered endpoint is reused for the rest of the process. Client errors
+such as `403` and `429`, and URLs on other hosts, are never downgraded.
+
+Set `DVDCOMPARE_ALLOW_HTTP_FALLBACK=0` to require HTTPS. As an emergency
+override, `DVDCOMPARE_BASE_URL=http://www.dvdcompare.net` starts directly on
+HTTP and avoids waiting for a failing HTTPS connection. HTTP traffic is not
+encrypted, including search terms.
+
 ### Regional releases
 
 Each dvdcompare page lists multiple regional releases (e.g. America, United Kingdom, Japan), each with its own disc contents and runtimes. By default, the CLI shows only the first release listed.

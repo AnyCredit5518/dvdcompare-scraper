@@ -1,15 +1,119 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import random
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from .models import FilmComparison, Release, SearchResult
 from .parser import parse_film_page, parse_search_results
 
-BASE_URL = "https://www.dvdcompare.net"
+_DEFAULT_BASE_URL = "https://www.dvdcompare.net"
+_OFFICIAL_HOSTS = {"dvdcompare.net", "www.dvdcompare.net"}
+
+
+def _configured_base_url() -> str:
+    return os.environ.get("DVDCOMPARE_BASE_URL", _DEFAULT_BASE_URL).rstrip("/")
+
+
+BASE_URL = _configured_base_url()
+_effective_base_url = BASE_URL
+
+log = logging.getLogger(__name__)
+
+
+def get_base_url() -> str:
+    """Return the DVDCompare origin currently selected for this process."""
+    return _effective_base_url
+
+
+def film_url(film_id: int | str) -> str:
+    """Return a film comparison URL on the currently selected origin."""
+    return f"{get_base_url()}/comparisons/film.php?fid={film_id}"
+
+
+def _http_fallback_allowed() -> bool:
+    value = os.environ.get("DVDCOMPARE_ALLOW_HTTP_FALLBACK", "1")
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _http_fallback_url(url: str) -> str | None:
+    parsed = urlsplit(url)
+    if (
+        not _http_fallback_allowed()
+        or parsed.scheme != "https"
+        or parsed.hostname not in _OFFICIAL_HOSTS
+    ):
+        return None
+    return urlunsplit(parsed._replace(scheme="http"))
+
+
+def _url_for_effective_endpoint(url: str) -> str:
+    parsed = urlsplit(url)
+    effective = urlsplit(_effective_base_url)
+    if (
+        parsed.hostname in _OFFICIAL_HOSTS
+        and effective.hostname in _OFFICIAL_HOSTS
+        and parsed.scheme == "https"
+        and effective.scheme == "http"
+    ):
+        return urlunsplit(
+            parsed._replace(scheme="http", netloc=effective.netloc)
+        )
+    return url
+
+
+async def _request_with_fallback(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    **kwargs,
+) -> httpx.Response:
+    """Send a request, retrying official-host HTTPS failures over HTTP."""
+    global _effective_base_url
+
+    url = _url_for_effective_endpoint(url)
+    fallback_url = _http_fallback_url(url)
+    try:
+        response = await _send_request(client, method, url, **kwargs)
+    except httpx.RequestError as exc:
+        if fallback_url is None:
+            raise
+        log.warning(
+            "DVDCompare HTTPS request failed (%s); retrying over HTTP",
+            type(exc).__name__,
+        )
+    else:
+        status_code = getattr(response, "status_code", 200)
+        if status_code < 500 or fallback_url is None:
+            return response
+        log.warning(
+            "DVDCompare HTTPS returned HTTP %s; retrying over HTTP",
+            status_code,
+        )
+
+    response = await _send_request(client, method, fallback_url, **kwargs)
+    if getattr(response, "status_code", 200) < 400:
+        fallback_origin = urlsplit(fallback_url)
+        _effective_base_url = urlunsplit(
+            (fallback_origin.scheme, fallback_origin.netloc, "", "", "")
+        )
+    return response
+
+
+async def _send_request(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    **kwargs,
+) -> httpx.Response:
+    request = getattr(client, "request", None)
+    if request is not None:
+        return await request(method, url, **kwargs)
+    return await getattr(client, method.lower())(url, **kwargs)
 
 # Use a real browser User-Agent and browser-typical headers so the scraper
 # doesn't trivially identify itself as a bot. The default UA used to literally
@@ -64,13 +168,15 @@ async def search(
     if own_client:
         client = _new_client()
     try:
-        resp = await client.post(
-            f"{BASE_URL}/comparisons/search.php",
+        resp = await _request_with_fallback(
+            client,
+            "POST",
+            f"{get_base_url()}/comparisons/search.php",
             data={"param": query, "searchtype": "text"},
-            headers={"Referer": f"{BASE_URL}/"},
+            headers={"Referer": f"{get_base_url()}/"},
         )
         resp.raise_for_status()
-        return parse_search_results(resp.text)
+        return parse_search_results(resp.text, base_url=get_base_url())
     finally:
         if own_client:
             await client.aclose()
@@ -120,7 +226,7 @@ async def find_film(
         await asyncio.sleep(2.0 + random.uniform(0, 1.0))  # human-like pause
         # Real browsers arrive at a film page via the search results, so
         # advertise that referer for the second request.
-        referer = f"{BASE_URL}/comparisons/search.php"
+        referer = f"{get_base_url()}/comparisons/search.php"
         return await get_film(
             best.film_id,
             client=client,
@@ -146,7 +252,7 @@ async def get_film(
     followed and the returned page's discs are spliced in place of the
     placeholders.
     """
-    url = f"{BASE_URL}/comparisons/film.php?fid={film_id}"
+    url = film_url(film_id)
     return await get_film_by_url(
         url,
         client=client,
@@ -171,7 +277,7 @@ async def get_film_by_url(
         client = _new_client()
     try:
         headers = {"Referer": referer} if referer else None
-        resp = await client.get(url, headers=headers)
+        resp = await _request_with_fallback(client, "GET", url, headers=headers)
         resp.raise_for_status()
         film = parse_film_page(resp.content)
         if resolve_pointers:
@@ -186,6 +292,24 @@ async def get_film_by_url(
                     referer=url,
                 )
         return film
+    finally:
+        if own_client:
+            await client.aclose()
+
+
+async def probe(*, client: httpx.AsyncClient | None = None) -> str:
+    """Check the comparisons endpoint and return the effective origin."""
+    own_client = client is None
+    if own_client:
+        client = _new_client()
+    try:
+        response = await _request_with_fallback(
+            client,
+            "GET",
+            f"{get_base_url()}/comparisons/",
+        )
+        response.raise_for_status()
+        return get_base_url()
     finally:
         if own_client:
             await client.aclose()

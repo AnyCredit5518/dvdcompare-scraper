@@ -839,6 +839,18 @@ class TestParseSearchResults:
         assert results[0].film_id == 100
         assert results[1].film_id == 200
 
+    def test_relative_links_use_response_origin(self):
+        html = '<a href="film.php?fid=100">Film A (2020)</a>'
+
+        results = parse_search_results(
+            html,
+            base_url="http://www.dvdcompare.net",
+        )
+
+        assert results[0].url == (
+            "http://www.dvdcompare.net/comparisons/film.php?fid=100"
+        )
+
     def test_js_redirect_single_result(self):
         html = """<html><body>
         <SCRIPT LANGUAGE="Javascript">
@@ -852,6 +864,21 @@ class TestParseSearchResults:
         assert results[0].film_id == 23028
         assert results[0].title == "X-Men The Animated Series"
         assert "fid=23028" in results[0].url
+
+    def test_js_redirect_uses_response_origin(self):
+        html = """<html><body>
+        <SCRIPT>location.href="film.php?fid=23028";</SCRIPT>
+        <h2>Search results for <i>X-Men The Animated Series</i></h2>
+        </body></html>"""
+
+        results = parse_search_results(
+            html,
+            base_url="http://www.dvdcompare.net",
+        )
+
+        assert results[0].url == (
+            "http://www.dvdcompare.net/comparisons/film.php?fid=23028"
+        )
 
     def test_js_redirect_not_used_when_links_present(self):
         html = """<html><body>

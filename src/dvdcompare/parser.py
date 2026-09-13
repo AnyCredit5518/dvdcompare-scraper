@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html as html_module
 import re
+from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
@@ -496,7 +497,11 @@ def _extract_format(title: str) -> str | None:
     return None
 
 
-def parse_search_results(html: str) -> list[SearchResult]:
+def parse_search_results(
+    html: str,
+    *,
+    base_url: str = "https://www.dvdcompare.net",
+) -> list[SearchResult]:
     """Parse a dvdcompare.net search results page.
 
     When the search returns exactly one hit, dvdcompare emits a JavaScript
@@ -521,7 +526,7 @@ def parse_search_results(html: str) -> list[SearchResult]:
             seen.add(film_id)
 
         if not href.startswith("http"):
-            href = f"https://www.dvdcompare.net/comparisons/{href}"
+            href = urljoin(f"{base_url.rstrip('/')}/comparisons/", href)
 
         results.append(SearchResult(
             title=text, url=href, film_id=film_id,
@@ -537,7 +542,10 @@ def parse_search_results(html: str) -> list[SearchResult]:
             )
             if m:
                 fid = int(m.group(2))
-                href = f"https://www.dvdcompare.net/comparisons/{m.group(1)}"
+                href = urljoin(
+                    f"{base_url.rstrip('/')}/comparisons/",
+                    m.group(1),
+                )
                 # Try to grab the title from the <h2> nearby.
                 h2 = soup.find("h2")
                 title = ""
