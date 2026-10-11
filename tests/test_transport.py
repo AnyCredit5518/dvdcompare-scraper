@@ -265,3 +265,7 @@ def test_configured_base_url_uses_environment_override(monkeypatch):
     monkeypatch.setenv("DVDCOMPARE_BASE_URL", "http://dvdcompare.net/")
 
     assert scraper._configured_base_url() == "http://dvdcompare.net"
+
+
+def test_browser_headers_leave_content_encoding_to_httpx():
+    assert "Accept-Encoding" not in scraper._build_headers()
