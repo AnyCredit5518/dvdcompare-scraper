@@ -114,18 +114,27 @@ def parse_feature_line(line: str) -> Feature:
     if line.endswith(":"):
         line = line[:-1].strip()
 
-    # 3. Extract runtime  (MM:SS) / (H:MM:SS) / (Play All - MM:SS) / (NNN mins)
-    #    Also handles "with Play All option - MM:SS"
-    runtime_match = re.search(
-        r"\((?:(?:with )?(Play All)(?: option)? - )?(\d{1,3}:\d{2}(?::\d{2})?|\d+\s*mins?)\)",
-        line,
-    )
+    # 3. Extract runtime  (MM:SS) / (H:MM:SS) / (NNN mins) — Play-All wording is step 3a's.
+    runtime_match = re.search(r"\((\d{1,3}:\d{2}(?::\d{2})?|\d+\s*mins?)\)", line)
     if runtime_match:
-        if runtime_match.group(1):
-            is_play_all = True
-        runtime_seconds = parse_runtime(runtime_match.group(2))
+        runtime_seconds = parse_runtime(runtime_match.group(1))
         line = line[: runtime_match.start()] + line[runtime_match.end() :]
         line = line.strip()
+
+    # 3a. Play-All wording in its own parenthesis: "(with Play All function)", "(Play All)",
+    # "(with 'Play All' option; 27:13)". The runtime may sit inside the same parenthesis after a
+    # "-" or ";", or in a separate one the main runtime step already took.
+    play_all_match = re.search(
+        r"\(\s*(?:with\s+)?['\"]?play\s+all['\"]?\s*(?:function|option)?\s*"
+        r"(?:[-;]\s*(\d{1,3}:\d{2}(?::\d{2})?|\d+\s*mins?))?\s*\)",
+        line,
+        re.IGNORECASE,
+    )
+    if play_all_match:
+        is_play_all = True
+        if play_all_match.group(1) and runtime_seconds is None:
+            runtime_seconds = parse_runtime(play_all_match.group(1))
+        line = (line[: play_all_match.start()] + line[play_all_match.end():]).strip()
 
     # 3b. Strip trailing colon again (may be exposed after runtime removal)
     if line.endswith(":"):
@@ -227,7 +236,10 @@ def parse_extras(extras_html: str) -> list[Disc]:
 
     discs: list[Disc] = []
     current_disc: Disc | None = None
-    current_group: Feature | None = None
+    # (depth, feature) stack: a dash run's length is the piece's depth; a piece parents
+    # under the most recent shallower piece. Pages jump depths (1 -> 4 -> 8), so pop to
+    # the nearest shallower entry rather than requiring a depth-1 predecessor.
+    group_stack: list[tuple[int, Feature]] = []
 
     for line in lines:
         if not line:
@@ -254,7 +266,7 @@ def parse_extras(extras_html: str) -> list[Disc]:
                     )
                     discs.append(placeholder)
                 current_disc = discs[-1]
-                current_group = None
+                group_stack.clear()
                 continue
 
         # Rich DISC header: DISC ONE (Blu-ray 4K)  or  DISC ONE
@@ -290,7 +302,7 @@ def parse_extras(extras_html: str) -> list[Disc]:
             if not replaced:
                 discs.append(new_disc)
             current_disc = new_disc
-            current_group = None
+            group_stack.clear()
             continue
 
         # From here on we treat the sentinel-stripped text as content
@@ -323,36 +335,44 @@ def parse_extras(extras_html: str) -> list[Disc]:
             line = stripped
             # fall through to feature parsing below
 
+        # A bare dash/whitespace run (separator or empty nesting marker) carries nothing.
+        if re.fullmatch(r"[\s-]+", line):
+            continue
+
         # Single-disc pages omit the DISC header — create a default disc
         # the first time we encounter a feature line.
         if current_disc is None:
             current_disc = Disc(number=1, format="")
             discs.append(current_disc)
 
-        # Sub-feature (starts with one or more "- " dash prefixes for nesting)
-        dash_match = re.match(r"^(-{1,3})\s+", line)
-        if dash_match:
-            feature = parse_feature_line(line[dash_match.end():])
+        # Nested piece: a leading dash run of any length; dashes may be spaced
+        # ("-- " and "- - " both appear on real pages). The run must contain a
+        # space so titles like "-9..." stay plain features. The dash count is
+        # the depth; a piece parents under the most recent shallower piece.
+        dash_match = re.match(r"^([\s-]+)(\S.*)$", line)
+        if dash_match and re.search(r"\s", dash_match.group(1)):
+            depth = dash_match.group(1).count("-")
+            feature = parse_feature_line(dash_match.group(2).strip())
             feature.pointer_fid = line_fid
             feature.pointer_url = line_url
-            if current_group:
-                current_group.children.append(feature)
+            while group_stack and group_stack[-1][0] >= depth:
+                group_stack.pop()
+            if group_stack:
+                group_stack[-1][1].children.append(feature)
             else:
                 current_disc.features.append(feature)
+            group_stack.append((depth, feature))
             continue
 
+        # A non-dash line is depth 0 — a heading of any shape (colon, quoted,
+        # plain, play-all) or a plain feature — and the parent candidate for
+        # the dash pieces below it.
         feature = parse_feature_line(line)
         feature.pointer_fid = line_fid
         feature.pointer_url = line_url
         current_disc.features.append(feature)
-
-        # Detect group header (trailing colon or play-all)
-        is_group = line.rstrip().endswith(":") or feature.is_play_all
-
-        if is_group:
-            current_group = feature
-        else:
-            current_group = None
+        group_stack.clear()
+        group_stack.append((0, feature))
 
     return discs
 

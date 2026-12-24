@@ -238,8 +238,8 @@ class TestParseExtras:
         assert len(discs[1].features) == 1
         assert discs[1].features[0].title == 'The Film - US TV Cut (1080p/English DTS 5.1)'
 
-    def test_multi_dash_nesting_stripped(self):
-        """Double/triple-dash nesting prefixes are stripped and become children."""
+    def test_multi_dash_depth_nesting(self):
+        """Dash-run lengths are depths: a piece nests under the nearest shallower one."""
         html = (
             '<b>DISC ONE (Blu-ray)</b><br>'
             'Production Diaries (480i):<br>'
@@ -252,18 +252,89 @@ class TestParseExtras:
         disc = discs[0]
         group = disc.features[0]
         assert group.title == "Production Diaries (480i)"
-        # All dash-prefixed lines become children of the group
-        assert len(group.children) == 4
-        assert group.children[0].title == "Production Diaries by Date"
-        assert group.children[1].title == "Play All"
-        assert group.children[1].runtime_seconds == 3 * 3600 + 50 * 60 + 18
-        assert group.children[2].title == "Day 1: Welcome"
-        assert group.children[2].runtime_seconds == 33
-        assert group.children[3].title == "Day 2: The Set"
-        assert group.children[3].runtime_seconds == 65
+        # "-- " (depth 2) is the only direct child of the depth-0 heading...
+        assert len(group.children) == 1
+        by_date = group.children[0]
+        assert by_date.title == "Production Diaries by Date"
+        # ...and the "--- " (depth 3) pieces nest under it, not under the heading.
+        assert [c.title for c in by_date.children] == ["Play All", "Day 1: Welcome", "Day 2: The Set"]
+        assert by_date.children[0].runtime_seconds == 3 * 3600 + 50 * 60 + 18
+        assert by_date.children[1].runtime_seconds == 33
+        assert by_date.children[2].runtime_seconds == 65
         # No leading dashes in any title
-        for child in group.children:
-            assert not child.title.startswith("-")
+        for feature in [group, by_date, *by_date.children]:
+            assert not feature.title.startswith("-")
+
+    def test_plain_heading_without_colon_nests(self):
+        """Headings of any shape (no colon, quoted) parent the dash pieces below them."""
+        html = (
+            '<b>DISC ONE (Blu-ray)</b><br>'
+            'Trailers<br>'
+            '- Teaser Trailer (1:38)<br>'
+            '"The Romulan Empire" Featurettes<br>'
+            '- Building the Romulan Empire (4:12)<br>'
+            '- Phoenix (2:05)<br>'
+        )
+        discs = parse_extras(html)
+        features = discs[0].features
+        assert [f.title for f in features] == ["Trailers", "The Romulan Empire"]
+        assert [c.title for c in features[0].children] == ["Teaser Trailer"]
+        assert [c.title for c in features[1].children] == ["Building the Romulan Empire", "Phoenix"]
+        assert features[0].children[0].runtime_seconds == 98
+
+    def test_section_depth_two_under_depth_one(self):
+        """Depth-1 sections (Storyboards/Galleries) each collect their own depth-2 pieces."""
+        html = (
+            '<b>DISC ONE (Blu-ray)</b><br>'
+            'Archives<br>'
+            '- Storyboards<br>'
+            '- - Scorpion Escape<br>'
+            '- Galleries<br>'
+            '- - Production<br>'
+            '- Easter Eggs<br>'
+            '- - Bryan Singer (3:00)<br>'
+        )
+        discs = parse_extras(html)
+        archives = discs[0].features[0]
+        assert archives.title == "Archives"
+        assert [c.title for c in archives.children] == ["Storyboards", "Galleries", "Easter Eggs"]
+        assert [c.title for c in archives.children[0].children] == ["Scorpion Escape"]
+        assert [c.title for c in archives.children[1].children] == ["Production"]
+        assert archives.children[2].children[0].runtime_seconds == 180
+
+    def test_depth_jump_nests_under_nearest_shallower(self):
+        """Pages jump depths (1 -> 4 -> 8); a piece parents under the nearest shallower one."""
+        html = (
+            '<b>DISC ONE (Blu-ray)</b><br>'
+            'Featurettes:<br>'
+            '- Making Of<br>'
+            '---- Behind the Scenes<br>'
+            '-------- Deleted Shot (0:45)<br>'
+        )
+        discs = parse_extras(html)
+        featurettes = discs[0].features[0]
+        making_of = featurettes.children[0]
+        assert making_of.title == "Making Of"
+        behind = making_of.children[0]
+        assert behind.title == "Behind the Scenes"
+        assert behind.children[0].title == "Deleted Shot"
+        assert behind.children[0].runtime_seconds == 45
+
+    def test_bare_dash_run_skipped_and_tight_dash_kept(self):
+        """A dash run with no content is skipped; a dash glued to text is not nesting."""
+        html = (
+            '<b>DISC ONE (Blu-ray)</b><br>'
+            'Group:<br>'
+            '--<br>'
+            '- Child (2:00)<br>'
+            '-9 Yard Sale (0:30)<br>'
+        )
+        discs = parse_extras(html)
+        features = discs[0].features
+        assert [f.title for f in features] == ["Group", "-9 Yard Sale"]
+        assert features[1].runtime_seconds == 30
+        assert [c.title for c in features[0].children] == ["Child"]
+        assert features[0].children[0].runtime_seconds == 120
 
     def test_disc_range_placeholders_expand(self):
         """``DISCS ONE - FOUR: Season 1`` expands to four placeholder discs
@@ -613,6 +684,63 @@ class TestParseFeatureLinePlayAllOption:
         assert f.title == "Making of Planet Earth III"
         assert f.feature_type == "behind-the-scenes montage"
         assert f.runtime_seconds == 54 * 60 + 15
+
+    def test_split_parenthesis_wording_and_runtime(self):
+        """The wording and the runtime live in separate parentheses; both leave the title."""
+        f = parse_feature_line("Deleted Scenes (with Play All function) (4:17)")
+        assert f.title == "Deleted Scenes"
+        assert f.is_play_all is True
+        assert f.runtime_seconds == 4 * 60 + 17
+
+    def test_wording_only_function_capitalized(self):
+        f = parse_feature_line("TV Spots (with Play All Function)")
+        assert f.title == "TV Spots"
+        assert f.is_play_all is True
+        assert f.runtime_seconds is None
+
+    def test_bare_play_all_parenthesis(self):
+        f = parse_feature_line("Trailers (Play All)")
+        assert f.title == "Trailers"
+        assert f.is_play_all is True
+
+    def test_quoted_heading_wording_only(self):
+        f = parse_feature_line('"Access: Inception, Fabrication, Longevity" (with Play All option)')
+        assert f.title == "Access: Inception, Fabrication, Longevity"
+        assert f.is_play_all is True
+
+    def test_quoted_play_all_with_semicolon_runtime(self):
+        f = parse_feature_line('"Interviews" (with "Play All" option; 27:13)')
+        assert f.title == "Interviews"
+        assert f.is_play_all is True
+        assert f.runtime_seconds == 27 * 60 + 13
+
+    def test_quoted_lowercase_play_all_with_dash_runtime(self):
+        f = parse_feature_line("\"Documentary\" (with 'Play all' option - 214:06)")
+        assert f.title == "Documentary"
+        assert f.is_play_all is True
+        assert f.runtime_seconds == 214 * 60 + 6
+
+    def test_commentary_wording_is_kept(self):
+        """Only Play-All wording is stripped; commentary wording names audio content and stays."""
+        f = parse_feature_line("Alternate Ending (with optional commentary by Director) (29:45)")
+        assert f.title == "Alternate Ending (with optional commentary by Director)"
+        assert f.is_play_all is False
+        assert f.runtime_seconds == 29 * 60 + 45
+
+    def test_play_all_heading_with_children_in_extras(self):
+        """The Star Trek V shape: a clean heading, flagged play-all, children nested under it."""
+        html = (
+            "<b>DISC ONE (Blu-ray)</b><br>"
+            "TV Spots (with Play All function) (3:14)<br>"
+            "- Vacation Is Over (0:32)<br>"
+            "- Renegade (0:32)<br>"
+        )
+        discs = parse_extras(html)
+        heading = discs[0].features[0]
+        assert heading.title == "TV Spots"
+        assert heading.is_play_all is True
+        assert heading.runtime_seconds == 3 * 60 + 14
+        assert [c.title for c in heading.children] == ["Vacation Is Over", "Renegade"]
 
 
 # ---------------------------------------------------------------------------
