@@ -130,6 +130,9 @@ def _print_feature(feature, indent: int = 4) -> None:
             parts.append(f"(Play All - {rt})")
         else:
             parts.append(f"({rt})")
+    if feature.runtime_parts_seconds:
+        joined = " + ".join(format_runtime(s) for s in feature.runtime_parts_seconds)
+        parts.append(f"({joined})")
     if feature.technical_notes:
         parts.append(f"[{feature.technical_notes}]")
     print(" ".join(parts))
