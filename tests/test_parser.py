@@ -568,6 +568,93 @@ class TestParseFilmPage:
 
 
 # ---------------------------------------------------------------------------
+# parse_film_page  -- release header: studio + edition separation
+# ---------------------------------------------------------------------------
+
+
+def _film_page_with_header(h3_inner):
+    """Minimal film page with one release carrying the given ``<h3>`` content."""
+    return f"""<html><body>
+<h2>Example Film (2009) (Blu-ray)</h2>
+<table border="0" align="center">
+<tr><td>
+<ul class="dvd">
+<h3>{h3_inner}</h3>
+</ul>
+</td></tr>
+</table>
+</body></html>"""
+
+
+class TestParseFilmPageReleaseHeader:
+    """The ``<h3>`` carries studio text, an optional year span, and an optional
+    ``<i>`` edition; the edition must never land flush against the studio."""
+
+    def test_edition_separated_from_studio(self):
+        film = parse_film_page(_film_page_with_header(
+            '<a name="1">Example Blu-ray - Example Pictures '
+            '<span class="disc-release-year">[2009 Release]</span><br>'
+            "<i>Deluxe Edition</i></a>"
+        ))
+        release = film.releases[0]
+        assert release.name == "Example Blu-ray - Example Pictures - Deluxe Edition"
+        assert release.year == 2009
+
+    def test_edition_without_year_span(self):
+        film = parse_film_page(_film_page_with_header(
+            '<a name="1">Example Blu-ray - Example Pictures<br>'
+            "<i>Recut & Extended</i></a>"
+        ))
+        release = film.releases[0]
+        assert release.name == "Example Blu-ray - Example Pictures - Recut & Extended"
+        assert release.year is None
+
+    def test_review_link_text_excluded(self):
+        film = parse_film_page(_film_page_with_header(
+            '<a name="1">Example Blu-ray - Example Pictures '
+            '<span class="disc-release-year">[2009 Release]</span><br>'
+            "<i>Deluxe Edition</i>"
+            '<a href="../review.php?rid=1" rel="external">'
+            '<img alt="Rewind Review" src="../images/other/review.gif"/></a></a>'
+        ))
+        assert film.releases[0].name == "Example Blu-ray - Example Pictures - Deluxe Edition"
+
+    def test_uppercase_seam_split_by_dom(self):
+        # The studio ends in capitals: no case boundary for a text heuristic to
+        # find in "ABCPlatinum"; the DOM edge is what splits it.
+        film = parse_film_page(_film_page_with_header(
+            '<a name="1">Example Blu-ray - ABC '
+            '<span class="disc-release-year">[2009 Release]</span><br>'
+            "<i>Platinum Edition</i></a>"
+        ))
+        assert film.releases[0].name == "Example Blu-ray - ABC - Platinum Edition"
+
+    def test_edition_keeps_internal_punctuation(self):
+        film = parse_film_page(_film_page_with_header(
+            '<a name="1">Example Blu-ray - Example Pictures '
+            '<span class="disc-release-year">[2009 Release]</span><br>'
+            "<i>Special Edition - Remastered & Extended</i></a>"
+        ))
+        assert film.releases[0].name == (
+            "Example Blu-ray - Example Pictures - Special Edition - Remastered & Extended"
+        )
+
+    def test_no_edition_name_unchanged(self):
+        film = parse_film_page(_film_page_with_header(
+            '<a name="1">Example Blu-ray - Example Pictures '
+            '<span class="disc-release-year">[2009 Release]</span></a>'
+        ))
+        assert film.releases[0].name == "Example Blu-ray - Example Pictures"
+
+    def test_no_year_span_no_edition_name_unchanged(self):
+        film = parse_film_page(_film_page_with_header(
+            '<a name="1">Example Blu-ray - Example Pictures</a>'
+        ))
+        assert film.releases[0].name == "Example Blu-ray - Example Pictures"
+        assert film.releases[0].year is None
+
+
+# ---------------------------------------------------------------------------
 # parse_runtime  -- "NNN mins" format
 # ---------------------------------------------------------------------------
 

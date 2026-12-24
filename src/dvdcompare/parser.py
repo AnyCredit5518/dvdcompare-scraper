@@ -4,7 +4,7 @@ import html as html_module
 import re
 from urllib.parse import urljoin
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from .models import Disc, Feature, FilmComparison, Release, SearchResult
 
@@ -363,6 +363,45 @@ def _detect_charset(raw: bytes) -> str | None:
     return m.group(2).decode("ascii") if m else None
 
 
+def _release_header(h3: Tag) -> tuple[int | None, str]:
+    """Year and name from a release ``<h3>``, read node-by-node.
+
+    ``get_text(strip=True)`` joins the edition ``<i>`` flush against the studio
+    name ("...Universal PicturesExtreme Edition"); the boundary between them is
+    in the DOM, so read the nodes apart and join studio and editions with
+    " - ", the separator the name already carries between region and studio.
+    The review anchor holds only an ``<img>`` and is skipped regardless.
+    """
+    year_span = h3.find("span", class_="disc-release-year")
+    release_year = None
+    if year_span:
+        ry_match = re.search(r"\[(\d{4})", year_span.get_text())
+        if ry_match:
+            release_year = int(ry_match.group(1))
+
+    editions = h3.find_all("i")
+    skipped = set()
+    for tag in [year_span, *editions, *h3.find_all("a", href=True)]:
+        if tag is not None:
+            skipped.add(id(tag))
+            skipped.update(id(t) for t in tag.find_all(True))
+
+    studio_pieces = []
+    for text_node in h3.find_all(string=True):
+        if any(id(parent) in skipped for parent in text_node.parents):
+            continue
+        piece = " ".join(text_node.split())
+        if piece:
+            studio_pieces.append(piece)
+
+    segments = [" ".join(studio_pieces)]
+    for edition in editions:
+        text = " ".join(edition.get_text().split())
+        if text:
+            segments.append(text)
+    return release_year, " - ".join(segment for segment in segments if segment)
+
+
 def parse_film_page(html: str | bytes) -> FilmComparison:
     """Parse a dvdcompare.net film comparison page into a :class:`FilmComparison`."""
     if isinstance(html, bytes):
@@ -434,17 +473,7 @@ def parse_film_page(html: str | bytes) -> FilmComparison:
                 continue
 
             # Release name and year
-            release_year = None
-            year_span = h3.find("span", class_="disc-release-year")
-            if year_span:
-                ry_match = re.search(r"\[(\d{4})", year_span.get_text())
-                if ry_match:
-                    release_year = int(ry_match.group(1))
-                release_name = h3.get_text(strip=True).replace(
-                    year_span.get_text(strip=True), ""
-                ).strip()
-            else:
-                release_name = h3.get_text(strip=True)
+            release_year, release_name = _release_header(h3)
 
             # Find extras
             discs: list[Disc] = []
