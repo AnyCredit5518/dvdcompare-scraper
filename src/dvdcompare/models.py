@@ -33,6 +33,13 @@ class Disc:
     is_film: bool = False
     title: str = ""
     features: list[Feature] = field(default_factory=list)
+    # The commentaries the page states under this disc's Extras listing — the disc's own,
+    # since a combo's discs can state different commentaries and one often rides a single
+    # disc — plus a single-disc release's "Commentaries:" section entries, the sole disc
+    # being the whole release. A release with no disc structure, or with several discs,
+    # states no disc to attribute the section's entries to, and they stand on the
+    # Release instead.
+    commentaries: list[Feature] = field(default_factory=list)
     # For box-set placeholders that link to another film page
     # (e.g. "DISCS ONE - FOUR: Season 1" -> fid=66231). Callers can
     # opt into following these via ``get_film(..., resolve_pointers=True)``.
@@ -47,6 +54,16 @@ class Release:
     name: str
     year: int | None = None
     discs: list[Disc] = field(default_factory=list)
+    # The release's standalone commentaries as features — a release with no disc structure, or
+    # with several discs, "Commentaries:" section entries, which state no disc to attribute them
+    # to. A single-disc release's section entries and any Extras-stated ones ride the disc
+    # (Disc.commentaries). A commentary is an audio track of the main feature, not a title of
+    # its own.
+    commentaries: list[Feature] = field(default_factory=list)
+    # Every other labeled section (Subtitles:, Aspect Ratio:, Notes:, Easter eggs:, …)
+    # as raw text, keyed by the label without its colon; first section wins on a
+    # repeated label.
+    sections: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

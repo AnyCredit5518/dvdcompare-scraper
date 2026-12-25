@@ -357,6 +357,57 @@ def parse_extras(extras_html: str) -> list[Disc]:
     return discs
 
 
+def parse_commentaries(commentaries_html: str) -> list[Feature]:
+    """Parse the inner HTML of a release's ``Commentaries:`` section into features.
+
+    The section's lines have the same shape as extras content lines (flat or
+    dash-nested, fid links included), so they go through :func:`parse_extras`;
+    the section carries no discs, and the features of every disc it produces
+    are the commentary list.
+    """
+    return [feature for disc in parse_extras(commentaries_html) for feature in disc.features]
+
+
+# A parenthetical mentioning a commentary is a bonus feature's note — "Alternate Ending
+# (with optional commentary by Director)" names a bonus carrying a commentary, not the
+# commentary itself — so a line states a commentary only when the word stands in its
+# title with such notes excluded.
+_COMMENTARY_NOTE_RE = re.compile(r"\s*\(([^()]*\bcommentary\b[^()]*)\)", re.IGNORECASE)
+
+
+def _is_commentary_line(title: str) -> bool:
+    """Whether a feature title states a standalone commentary — "Audio commentary by …",
+    "Text Commentary by …"."""
+    return "commentary" in _COMMENTARY_NOTE_RE.sub("", title).casefold()
+
+
+def _attach_extras_commentaries(discs: list[Disc]) -> None:
+    """Move each disc's commentary lines off its features and onto the disc's commentaries.
+
+    A commentary is an audio track of the disc's main feature, not a title on the disc, so
+    the lines leave the features listing. Which disc states which stays with the disc: a
+    combo's discs can state different commentaries, and one often rides a single disc
+    alone, so a release-level roll-up would lose the attribution. Page order within the
+    disc is kept — the entries pair with the disc's tracks in the order they are listed.
+    """
+    for disc in discs:
+        lines = [feature for feature in disc.features if _is_commentary_line(feature.title)]
+        if lines:
+            disc.features = [feature for feature in disc.features if not _is_commentary_line(feature.title)]
+            disc.commentaries.extend(lines)
+
+
+def _description_text(desc_div: Tag) -> str:
+    """Raw text of a section description div: ``<br>`` as newlines, tags stripped,
+    entities decoded, blank lines dropped. Each line is trimmed and its internal
+    whitespace collapsed, the way HTML renders it; line breaks are kept."""
+    prepared = re.sub(r"<br\s*/?>", "\n", desc_div.decode_contents())
+    text = re.sub(r"<[^>]+>", "", prepared)
+    text = html_module.unescape(text)
+    lines = (re.sub(r"\s+", " ", ln).strip() for ln in text.split("\n"))
+    return "\n".join(ln for ln in lines if ln)
+
+
 def _detect_charset(raw: bytes) -> str | None:
     """Sniff charset from an HTML meta tag in the first 2 KB."""
     m = re.search(rb'charset=(["\']?)([^"\'\s;>]+)\1', raw[:2048])
@@ -446,18 +497,50 @@ def parse_film_page(html: str | bytes) -> FilmComparison:
             else:
                 release_name = h3.get_text(strip=True)
 
-            # Find extras
+            # Every labeled section: Extras becomes discs, Commentaries becomes a
+            # feature list, and the rest are kept as raw text keyed by label. A page
+            # without a Commentaries section states its commentaries under Extras
+            # instead, and those lines move onto the disc that lists them.
             discs: list[Disc] = []
+            commentaries: list[Feature] = []
+            sections: dict[str, str] = {}
             for li in ul.find_all("li", recursive=False):
                 label_div = li.find("div", class_="label")
-                if label_div and "Extras:" in label_div.get_text():
-                    desc_div = li.find("div", class_="description")
-                    if desc_div:
+                if not label_div:
+                    continue
+                # Header li's (film title, release header, overall) carry &nbsp; labels.
+                label = " ".join(label_div.get_text().replace("\xa0", " ").split())
+                if not label:
+                    continue
+                desc_div = li.find("div", class_="description")
+                if desc_div is None:
+                    continue
+                lowered = label.lower()
+                if "extras" in lowered:
+                    if not discs:
                         discs = parse_extras(desc_div.decode_contents())
-                    break
+                elif "commentar" in lowered:
+                    commentaries.extend(parse_commentaries(desc_div.decode_contents()))
+                else:
+                    sections.setdefault(label.rstrip(":"), _description_text(desc_div))
+
+            if commentaries and len(discs) == 1:
+                # The section states no discs: a single disc is the whole release, so its
+                # entries ride the disc; with no discs, or more than one, none can be
+                # attributed to, and they stand on the release.
+                discs[0].commentaries.extend(commentaries)
+                commentaries = []
+            elif not commentaries:
+                _attach_extras_commentaries(discs)
 
             releases.append(
-                Release(name=release_name, year=release_year, discs=discs)
+                Release(
+                    name=release_name,
+                    year=release_year,
+                    discs=discs,
+                    commentaries=commentaries,
+                    sections=sections,
+                )
             )
 
     return FilmComparison(

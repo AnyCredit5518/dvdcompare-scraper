@@ -83,9 +83,9 @@ dvdcompare --id 67210 --json | ConvertFrom-Json | ForEach-Object {
 ## Data model
 
 - `FilmComparison`: top-level object with title, year, format, director, IMDB info, and a list of `Release` objects.
-- `Release`: a regional release with name (e.g. "Blu-ray ALL America - BBC"), year, and a list of `Disc` objects.
-- `Disc`: a single disc with number, format (e.g. "Blu-ray 4K"), and a list of `Feature` objects.
-- `Feature`: a bonus feature with title, runtime, type, year, technical notes, play-all flag, and optional children (for grouped features like "Making Of" collections or episode groups).
+- `Release`: a regional release with name (e.g. "Blu-ray ALL America - BBC"), year, and a list of `Disc` objects. The name joins the studio text and any edition lines with " - " (e.g. "Blu-ray ALL America - BBC - Special Edition"). The page's `Commentaries:` section arrives as `commentaries` on some pages; a page that states its commentaries as plain lines under `Extras:` instead attaches each line to the disc (below) that lists it. Every other labeled section (`Subtitles:`, `Aspect Ratio:`, `Notes:`, `Easter eggs:`, …) arrives as `sections`, raw text keyed by the label without its colon.
+- `Disc`: a single disc with number, format (e.g. "Blu-ray 4K"), a list of `Feature` objects, and `commentaries` — the commentary features the page states under this disc's `Extras:` listing, plus a single-disc release's `Commentaries:` section entries.
+- `Feature`: a bonus feature with title, runtime, type, year, technical notes, play-all flag, and optional children (for grouped features like "Making Of" collections or episode groups). A "+"-joined runtime — "(2:43 + 18:15)" — arrives as `runtime_parts_seconds`, the parts the disc carries as separate titles, with `runtime_seconds` left `None`.
 
 ## Tests
 

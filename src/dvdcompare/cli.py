@@ -114,6 +114,23 @@ def _print_text(film, args: argparse.Namespace) -> None:
                 print("    The Film")
             for feature in disc.features:
                 _print_feature(feature, indent=4)
+            if disc.commentaries:
+                print("    Commentaries:")
+                for commentary in disc.commentaries:
+                    _print_feature(commentary, indent=6)
+
+        if release.commentaries:
+            print("\n  Commentaries:")
+            for commentary in release.commentaries:
+                _print_feature(commentary, indent=4)
+
+        if release.sections:
+            print("\n  Sections:")
+            for label, text in release.sections.items():
+                lines = text.split("\n")
+                print(f"    {label}: {lines[0]}")
+                for extra_line in lines[1:]:
+                    print(f"      {extra_line}")
         print()
 
 
