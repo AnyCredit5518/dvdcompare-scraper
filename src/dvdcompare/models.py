@@ -25,6 +25,16 @@ class Feature:
 
 
 @dataclass
+class Cut:
+    """One cut of the film a release carries, as the page's CUTS section states it: the cut's
+    name and the runtime the section gives it. A release whose whole film is uncut, with no cut
+    named, states no cuts."""
+
+    name: str
+    runtime_seconds: int
+
+
+@dataclass
 class Disc:
     """A single disc in a release."""
 
@@ -64,6 +74,11 @@ class Release:
     # as raw text, keyed by the label without its colon; first section wins on a
     # repeated label.
     sections: dict[str, str] = field(default_factory=dict)
+    # The cuts the page's CUTS section states for this release — each cut's name and the
+    # runtime the section gives it. The section sits outside the release table and its lines
+    # carry no marker tying them to a release, so the join reads each line's release words
+    # (format, region, edition, studio) against the release's own name.
+    cuts: list[Cut] = field(default_factory=list)
 
 
 @dataclass

@@ -1213,3 +1213,151 @@ class TestParseSearchResults:
         Found 0 result(s).</body></html>"""
         results = parse_search_results(html)
         assert results == []
+
+
+# ---------------------------------------------------------------------------
+# parse_film_page  -- the CUTS section
+# ---------------------------------------------------------------------------
+
+
+def _film_page_with_cuts(release_headers, cuts_lines):
+    """Minimal film page with the given release ``<h3>``s in the table, then the page-level
+    CUTS section carrying the given lines."""
+    rows = "\n".join(f'<tr><td><ul class="dvd"><h3>{header}</h3></ul></td></tr>' for header in release_headers)
+    items = "\n".join(f"<li>{line}</li>" for line in cuts_lines)
+    return f"""<html><body>
+<h2>Example Film (2009) (Blu-ray)</h2>
+<table border="0" align="center">
+{rows}
+</table>
+<ul class="dvd">
+<li><div class="label">&nbsp;</div><div class="description">
+<h3>CUTS:</h3><ul style="margin-top:0;margin-bottom:2em">{items}</ul>
+</div></li>
+</ul>
+</body></html>"""
+
+
+class TestParseCutsSection:
+    """The page-level CUTS section: one line per release, tied to its release by the release's
+    words, each stated cut carrying the runtime the section gives it."""
+
+    def test_the_stated_cuts_ride_the_release_they_are_worded_for(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes the theatrical "
+             "cut (109:56) and the director's cut (113:21)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("theatrical cut", 6596),
+            ("director's cut", 6801),
+        ]
+
+    def test_a_bare_release_runtime_names_no_cut(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts (116:30)."],
+        ))
+        assert film.releases[0].cuts == []
+
+    def test_a_single_stated_cut(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - Theatrical Cut (135:58)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Cut", 8158),
+        ]
+
+    def test_every_runtime_parenthesis_contributes_its_name_phrase(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes The Final Cut "
+             "in 4K (117:31), as well as the following cuts in 1080p: The Final Cut (117:36), "
+             "the US theatrical version (117:16), the International theatrical version "
+             "(117:25), the Director's Cut (116:34) and a Workprint version (110:05)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Final Cut in 4K", 7051),
+            ("Final Cut", 7056),
+            ("US theatrical version", 7036),
+            ("International theatrical version", 7045),
+            ("Director's Cut", 6994),
+            ("Workprint version", 6605),
+        ]
+
+    def test_a_closing_paren_and_a_joining_word_bound_a_name(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes the Theatrical "
+             "Version (147:11) the Redux Version (196:03), and the Final Cut (181:58)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Version", 8831),
+            ("Redux Version", 11763),
+            ("Final Cut", 10918),
+        ]
+
+    def test_two_joining_words_together_still_bound_a_name(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes the Theatrical "
+             "Cut (136:03) and with the Alternate Ending (141:33)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Cut", 8163),
+            ("Alternate Ending", 8493),
+        ]
+
+    def test_the_edition_position_in_the_words_does_not_matter(self):
+        # The release name carries the edition last (the header builder appends it); the
+        # section's line carries it mid-prefix. The words alone tie the two.
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures <i>Special Edition</i>"],
+            ["Example Blu-ray ALL Special Edition  America- Example Pictures - No cuts - "
+             "The Final Cut (117:31)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Final Cut", 7051),
+        ]
+
+    def test_a_line_worded_for_no_release_is_dropped(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example DVD ALL France- Other Pictures - No cuts - Theatrical Cut (100:00)."],
+        ))
+        assert film.releases[0].cuts == []
+
+    def test_releases_sharing_their_words_take_lines_in_page_order(self):
+        film = parse_film_page(_film_page_with_cuts(
+            [
+                '<a name="1">Example Blu-ray America- Example Pictures</a> '
+                '<span class="disc-release-year">[2010 Release]</span>',
+                '<a name="2">Example Blu-ray America- Example Pictures</a> '
+                '<span class="disc-release-year">[2015 Release]</span>',
+            ],
+            [
+                "Example Blu-ray America- Example Pictures - No cuts - Theatrical Cut (100:00).",
+                "Example Blu-ray America- Example Pictures - No cuts - Extended Cut (120:00).",
+            ],
+        ))
+        assert [c.name for c in film.releases[0].cuts] == ["Theatrical Cut"]
+        assert [c.name for c in film.releases[1].cuts] == ["Extended Cut"]
+
+    def test_a_censored_line_is_skipped_without_breaking_the_release(self):
+        # A "Cuts:" desc lists deleted scenes, whose runtimes name the scenes, not cut
+        # versions; the line is dropped and the release's other lines still tie.
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            [
+                "Example Blu-ray ALL America- Example Pictures - Cuts: 1 scene deleted (2:43).",
+                "Example Blu-ray ALL America- Example Pictures - No cuts - Theatrical Cut (135:58).",
+            ],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Cut", 8158),
+        ]
+
+    def test_a_page_without_the_section_states_no_cuts(self):
+        film = parse_film_page(_film_page_with_sections([]))
+        assert film.releases[0].cuts == []
