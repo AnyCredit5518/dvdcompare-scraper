@@ -6,7 +6,7 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 
-from .models import Disc, Feature, FilmComparison, Release, SearchResult
+from .models import Cut, Disc, Feature, FilmComparison, Release, SearchResult
 
 _DISC_WORDS = {
     "ONE": 1,
@@ -357,10 +357,195 @@ def parse_extras(extras_html: str) -> list[Disc]:
     return discs
 
 
+def parse_commentaries(commentaries_html: str) -> list[Feature]:
+    """Parse the inner HTML of a release's ``Commentaries:`` section into features.
+
+    The section's lines have the same shape as extras content lines (flat or
+    dash-nested, fid links included), so they go through :func:`parse_extras`;
+    the section carries no discs, and the features of every disc it produces
+    are the commentary list.
+    """
+    return [feature for disc in parse_extras(commentaries_html) for feature in disc.features]
+
+
+# A parenthetical mentioning a commentary is a bonus feature's note — "Alternate Ending
+# (with optional commentary by Director)" names a bonus carrying a commentary, not the
+# commentary itself — so a line states a commentary only when the word stands in its
+# title with such notes excluded.
+_COMMENTARY_NOTE_RE = re.compile(r"\s*\(([^()]*\bcommentary\b[^()]*)\)", re.IGNORECASE)
+
+
+def _is_commentary_line(title: str) -> bool:
+    """Whether a feature title states a standalone commentary — "Audio commentary by …",
+    "Text Commentary by …"."""
+    return "commentary" in _COMMENTARY_NOTE_RE.sub("", title).casefold()
+
+
+def _attach_extras_commentaries(discs: list[Disc]) -> None:
+    """Move each disc's commentary lines off its features and onto the disc's commentaries.
+
+    A commentary is an audio track of the disc's main feature, not a title on the disc, so
+    the lines leave the features listing. Which disc states which stays with the disc: a
+    combo's discs can state different commentaries, and one often rides a single disc
+    alone, so a release-level roll-up would lose the attribution. Page order within the
+    disc is kept — the entries pair with the disc's tracks in the order they are listed.
+    """
+    for disc in discs:
+        lines = [feature for feature in disc.features if _is_commentary_line(feature.title)]
+        if lines:
+            disc.features = [feature for feature in disc.features if not _is_commentary_line(feature.title)]
+            disc.commentaries.extend(lines)
+
+
+def _description_text(desc_div: Tag) -> str:
+    """Raw text of a section description div: ``<br>`` as newlines, tags stripped,
+    entities decoded, blank lines dropped. Each line is trimmed and its internal
+    whitespace collapsed, the way HTML renders it; line breaks are kept."""
+    prepared = re.sub(r"<br\s*/?>", "\n", desc_div.decode_contents())
+    text = re.sub(r"<[^>]+>", "", prepared)
+    text = html_module.unescape(text)
+    lines = (re.sub(r"\s+", " ", ln).strip() for ln in text.split("\n"))
+    return "\n".join(ln for ln in lines if ln)
+
+
 def _detect_charset(raw: bytes) -> str | None:
     """Sniff charset from an HTML meta tag in the first 2 KB."""
     m = re.search(rb'charset=(["\']?)([^"\'\s;>]+)\1', raw[:2048])
     return m.group(2).decode("ascii") if m else None
+
+
+def _release_header(h3: Tag) -> tuple[int | None, str]:
+    """Year and name from a release ``<h3>``, read node-by-node.
+
+    ``get_text(strip=True)`` joins the edition ``<i>`` flush against the studio
+    name ("...Universal PicturesExtreme Edition"); the boundary between them is
+    in the DOM, so read the nodes apart and join studio and editions with
+    " - ", the separator the name already carries between region and studio.
+    The review anchor holds only an ``<img>`` and is skipped regardless.
+    """
+    year_span = h3.find("span", class_="disc-release-year")
+    release_year = None
+    if year_span:
+        ry_match = re.search(r"\[(\d{4})", year_span.get_text())
+        if ry_match:
+            release_year = int(ry_match.group(1))
+
+    editions = h3.find_all("i")
+    skipped = set()
+    for tag in [year_span, *editions, *h3.find_all("a", href=True)]:
+        if tag is not None:
+            skipped.add(id(tag))
+            skipped.update(id(t) for t in tag.find_all(True))
+
+    studio_pieces = []
+    for text_node in h3.find_all(string=True):
+        if any(id(parent) in skipped for parent in text_node.parents):
+            continue
+        piece = " ".join(text_node.split())
+        if piece:
+            studio_pieces.append(piece)
+
+    segments = [" ".join(studio_pieces)]
+    for edition in editions:
+        text = " ".join(edition.get_text().split())
+        if text:
+            segments.append(text)
+    return release_year, " - ".join(segment for segment in segments if segment)
+
+
+# The CUTS section: a page-level ``ul.dvd`` after the release table whose ``CUTS:`` header's li
+# holds one line per release — the release's words, then "no cuts" and what the release carries:
+# "Blu-ray ALL America- Example Pictures - No cuts - includes the theatrical cut (109:56) and
+# the director's cut (113:21)." The lines carry no link or marker tying them to the releases;
+# the release's own words (format, region, edition, studio) are what tie them.
+_CUTS_LINE_RE = re.compile(r"^(?P<prefix>.+?)\s+-\s+no cuts\b(?P<rest>.*)$", re.IGNORECASE)
+
+# A cut's name runs from the last boundary — a comma, semicolon, colon, closing paren, or a
+# joining word — back to its runtime's parenthesis, less leading fillers: "includes the
+# theatrical cut (109:56)" names the theatrical cut.
+_CUT_NAME_BOUNDARIES = (",", ";", ":", ")", " and ", " with ", " also ")
+_CUT_NAME_FILLERS = frozenset({"the", "a", "an", "includes", "including", "with", "and", "also", "following"})
+
+
+def _parse_cut_names(rest: str) -> list[Cut]:
+    """The cuts a CUTS line's "no cuts" remainder names, each with its stated runtime: every
+    ``(runtime)`` parenthesis contributes the name phrase before it. A remainder opening with
+    the parenthesis — "No cuts (116:30)" — states the release's runtime, not a cut, and names
+    none. Only "No cuts" descs reach here: a censored release's "Cuts:" desc lists deleted
+    scenes, whose runtimes name the scenes, not cut versions."""
+    rest = re.sub(r"^[\s-]+", "", rest.strip())
+    if rest.startswith("("):
+        return []
+    cuts: list[Cut] = []
+    for match in re.finditer(rf"\(({_RUNTIME_UNIT})\)", rest):
+        name = _cut_name_before(rest, match.start())
+        if name:
+            cuts.append(Cut(name=name, runtime_seconds=parse_runtime(match.group(1))))
+    return cuts
+
+
+def _cut_name_before(text: str, end: int) -> str:
+    """The name phrase preceding a runtime parenthesis: the text since the last boundary, with
+    leading fillers and stray punctuation gone."""
+    start = 0
+    for boundary in _CUT_NAME_BOUNDARIES:
+        index = text.rfind(boundary, 0, end)
+        if index >= 0 and index + len(boundary) > start:
+            start = index + len(boundary)
+    words = text[start:end].split()
+    while words and words[0].strip(",.;:").casefold() in _CUT_NAME_FILLERS:
+        words = words[1:]
+    return " ".join(words).strip(" ,.;:")
+
+
+def _release_tokens(text: str) -> frozenset:
+    """The comparable words of a release name or a CUTS line's prefix: case folded, punctuation
+    split, the edition's position in the words not mattering."""
+    return frozenset(re.findall(r"[a-z0-9']+", text.casefold()))
+
+
+def _attach_stated_cuts(soup: BeautifulSoup, releases: list[Release]) -> None:
+    """Attach the page-level CUTS section's per-release lines to the releases they name.
+
+    A line ties to a release when the token set of the line's prefix equals the token set of the
+    release's name — spacing, punctuation, and the edition's position differ between the two and
+    the words alone carry the tie. Releases sharing one token set (differing only by release
+    year) take their lines in page order; a line tying to no release is dropped.
+    """
+    header = soup.find("h3", string=re.compile(r"^\s*CUTS:\s*$", re.IGNORECASE))
+    if header is None:
+        return
+    li = header.find_parent("li")
+    if li is None:
+        return
+    description = li.find("div", class_="description")
+    if description is None:
+        return
+    section = description.find("ul")
+    if section is None:
+        return
+    lines = [
+        re.sub(r"\s+", " ", item.get_text()).strip()
+        for item in section.find_all("li", recursive=False)
+    ]
+    parsed = []
+    for line in lines:
+        match = _CUTS_LINE_RE.match(line)
+        if match is None:
+            continue
+        parsed.append((_release_tokens(match.group("prefix")), _parse_cut_names(match.group("rest"))))
+    by_tokens: dict[frozenset, list[Release]] = {}
+    for release in releases:
+        by_tokens.setdefault(_release_tokens(release.name), []).append(release)
+    taken: dict[frozenset, int] = {}
+    for tokens, cuts in parsed:
+        candidates = by_tokens.get(tokens)
+        if not candidates:
+            continue
+        index = taken.get(tokens, 0)
+        taken[tokens] = index + 1
+        if index < len(candidates):
+            candidates[index].cuts = cuts
 
 
 def parse_film_page(html: str | bytes) -> FilmComparison:
@@ -446,19 +631,56 @@ def parse_film_page(html: str | bytes) -> FilmComparison:
             else:
                 release_name = h3.get_text(strip=True)
 
-            # Find extras
+            # Every labeled section: Extras becomes discs, Commentaries becomes a
+            # feature list, and the rest are kept as raw text keyed by label. A page
+            # without a Commentaries section states its commentaries under Extras
+            # instead, and those lines move onto the disc that lists them.
             discs: list[Disc] = []
+            commentaries: list[Feature] = []
+            sections: dict[str, str] = {}
             for li in ul.find_all("li", recursive=False):
                 label_div = li.find("div", class_="label")
-                if label_div and "Extras:" in label_div.get_text():
-                    desc_div = li.find("div", class_="description")
-                    if desc_div:
+                if not label_div:
+                    continue
+                # Header li's (film title, release header, overall) carry &nbsp; labels.
+                label = " ".join(label_div.get_text().replace("\xa0", " ").split())
+                if not label:
+                    continue
+                desc_div = li.find("div", class_="description")
+                if desc_div is None:
+                    continue
+                lowered = label.lower()
+                if "extras" in lowered:
+                    if not discs:
                         discs = parse_extras(desc_div.decode_contents())
-                    break
+                elif "commentar" in lowered:
+                    commentaries.extend(parse_commentaries(desc_div.decode_contents()))
+                else:
+                    sections.setdefault(label.rstrip(":"), _description_text(desc_div))
+
+            if commentaries and len(discs) == 1:
+                # The section states no discs: a single disc is the whole release, so its
+                # entries ride the disc; with no discs, or more than one, none can be
+                # attributed to, and they stand on the release.
+                discs[0].commentaries.extend(commentaries)
+                commentaries = []
+            elif not commentaries:
+                _attach_extras_commentaries(discs)
 
             releases.append(
-                Release(name=release_name, year=release_year, discs=discs)
+                Release(
+                    name=release_name,
+                    year=release_year,
+                    discs=discs,
+                    commentaries=commentaries,
+                    sections=sections,
+                )
             )
+
+    # --- CUTS section ---
+    # The section sits outside the release table: attach its per-release lines to the
+    # releases by their words.
+    _attach_stated_cuts(soup, releases)
 
     return FilmComparison(
         title=title,

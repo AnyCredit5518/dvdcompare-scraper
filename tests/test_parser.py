@@ -6,6 +6,7 @@ from dvdcompare.parser import (
     _extract_format,
     _extract_year,
     format_runtime,
+    parse_commentaries,
     parse_extras,
     parse_feature_line,
     parse_film_page,
@@ -824,6 +825,324 @@ class TestParseFilmPagePlanetEarthDiscs:
 
 
 # ---------------------------------------------------------------------------
+# parse_feature_line  -- "+"-joined multi-runtime entries
+# ---------------------------------------------------------------------------
+
+
+class TestParseFeatureLineMultiRuntime:
+    def test_plus_joined_runtimes_become_parts(self):
+        f = parse_feature_line(
+            "Photo Gallery with Audio Introduction by Photographer Neal Preston (2:43 + 18:15)"
+        )
+        assert f.title == "Photo Gallery with Audio Introduction by Photographer Neal Preston"
+        assert f.runtime_seconds is None
+        assert f.runtime_parts_seconds == [2 * 60 + 43, 18 * 60 + 15]
+
+    def test_three_parts(self):
+        f = parse_feature_line("Gallery (1:00 + 2:00 + 3:00)")
+        assert f.title == "Gallery"
+        assert f.runtime_parts_seconds == [60, 120, 180]
+
+    def test_mixed_units(self):
+        f = parse_feature_line("Gallery (2:43 + 18 mins)")
+        assert f.runtime_parts_seconds == [2 * 60 + 43, 18 * 60]
+
+    def test_h_mm_ss_part(self):
+        f = parse_feature_line("Gallery (1:30:00 + 2:43)")
+        assert f.runtime_parts_seconds == [5400, 2 * 60 + 43]
+
+    def test_single_runtime_has_no_parts(self):
+        f = parse_feature_line("Teaser (1:11)")
+        assert f.runtime_seconds == 71
+        assert f.runtime_parts_seconds == []
+
+    def test_parts_entry_with_quoted_title_year_and_type(self):
+        f = parse_feature_line('"Gallery" 2001 featurette (2:43 + 18:15)')
+        assert f.title == "Gallery"
+        assert f.year == 2001
+        assert f.feature_type == "featurette"
+        assert f.runtime_parts_seconds == [163, 1095]
+
+    def test_grouped_entry_among_flat_extras(self):
+        """The fid 31379 shape: a flat combined entry among flat lines; siblings untouched."""
+        html = (
+            "<b>DISC ONE (Blu-ray)</b><br>"
+            "Photo Gallery with Audio Introduction (2:43 + 18:15)<br>"
+            "Mask Test (3:23)<br>"
+        )
+        discs = parse_extras(html)
+        entry = discs[0].features[0]
+        assert entry.title == "Photo Gallery with Audio Introduction"
+        assert entry.runtime_parts_seconds == [163, 1095]
+        assert entry.runtime_seconds is None
+        assert discs[0].features[1].title == "Mask Test"
+
+
+# ---------------------------------------------------------------------------
+# parse_commentaries
+# ---------------------------------------------------------------------------
+
+
+class TestParseCommentaries:
+    def test_flat_line(self):
+        feats = parse_commentaries(
+            "Audio Commentary by director Cameron Crowe and composer Nancy Wilson"
+        )
+        assert len(feats) == 1
+        assert feats[0].title == (
+            "Audio Commentary by director Cameron Crowe and composer Nancy Wilson"
+        )
+
+    def test_parenthetical_stays_in_title(self):
+        feats = parse_commentaries(
+            "Audio Commentary by director (featuring a phone conversation with Tom Cruise)"
+        )
+        assert feats[0].title == (
+            "Audio Commentary by director (featuring a phone conversation with Tom Cruise)"
+        )
+
+    def test_multiple_lines(self):
+        feats = parse_commentaries("Commentary by A<br>Commentary by B<br>")
+        assert [f.title for f in feats] == ["Commentary by A", "Commentary by B"]
+
+    def test_dashed_pieces_nest_under_heading(self):
+        feats = parse_commentaries("Commentary:<br>- Track One<br>- Track Two<br>")
+        assert len(feats) == 1
+        assert feats[0].title == "Commentary"
+        assert [c.title for c in feats[0].children] == ["Track One", "Track Two"]
+
+    def test_empty_section(self):
+        assert parse_commentaries("") == []
+        assert parse_commentaries("&nbsp;") == []
+
+
+# ---------------------------------------------------------------------------
+# parse_film_page  -- labeled sections beyond Extras
+# ---------------------------------------------------------------------------
+
+
+def _film_page_with_sections(section_lis):
+    """Minimal film page with one release carrying the given ``(label, description)`` li's."""
+    lis = "\n".join(
+        f'<li><div class="label">{label}</div><div class="description">{desc}</div></li>'
+        for label, desc in section_lis
+    )
+    return f"""<html><body>
+<h2>Example Film (2009) (Blu-ray)</h2>
+<table border="0" align="center">
+<tr><td>
+<ul class="dvd">
+<li><div class="label">&nbsp;</div><div class="description"><h3>Example Blu-ray - Example Pictures</h3></div></li>
+{lis}
+</ul>
+</td></tr>
+</table>
+</body></html>"""
+
+
+class TestParseFilmPageSections:
+    def test_commentaries_section_becomes_feature_list(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Commentaries:", "Audio Commentary by director Cameron Crowe"),
+        ]))
+        release = film.releases[0]
+        assert [c.title for c in release.commentaries] == [
+            "Audio Commentary by director Cameron Crowe"
+        ]
+        assert "Commentaries" not in release.sections
+
+    def test_spec_sections_kept_as_raw_text(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Subtitles:", "English HoH, French (Canadian)"),
+            ("Aspect Ratio:", "1.78:1"),
+            ("Notes:", "Line one<br>Line two"),
+        ]))
+        sections = film.releases[0].sections
+        assert sections["Subtitles"] == "English HoH, French (Canadian)"
+        assert sections["Aspect Ratio"] == "1.78:1"
+        assert sections["Notes"] == "Line one\nLine two"
+
+    def test_extras_still_become_discs(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray)</b><br>* The Film<br>Gag Reel (5:27)<br>"),
+        ]))
+        release = film.releases[0]
+        assert len(release.discs) == 1
+        assert release.discs[0].is_film is True
+        assert [f.title for f in release.discs[0].features] == ["Gag Reel"]
+        assert "Extras" not in release.sections
+
+    def test_header_li_labels_are_skipped(self):
+        film = parse_film_page(_film_page_with_sections([]))
+        assert film.releases[0].sections == {}
+        assert film.releases[0].commentaries == []
+
+    def test_repeated_label_first_wins(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Notes:", "First"),
+            ("Notes:", "Second"),
+        ]))
+        assert film.releases[0].sections["Notes"] == "First"
+
+    def test_oppenheimer_subtitles_captured(self, oppenheimer_html):
+        film = parse_film_page(oppenheimer_html)
+        assert film.releases[0].sections["Subtitles"] == (
+            "English HoH, French (Canadian), Spanish (Latin)"
+        )
+        assert film.releases[1].sections == {}
+
+    def test_commentaries_empty_when_page_has_none(self, oppenheimer_html):
+        film = parse_film_page(oppenheimer_html)
+        assert all(r.commentaries == [] for r in film.releases)
+
+
+# ---------------------------------------------------------------------------
+# parse_film_page  -- commentaries stated under Extras
+# ---------------------------------------------------------------------------
+
+
+class TestParseExtrasCommentaryAttachment:
+    """Commentaries stated under a disc's Extras listing ride that disc, not the release:
+    a combo's discs can state different commentaries, and one often rides a single disc
+    alone, so a release-level roll-up would lose which disc states which."""
+
+    def test_extras_commentary_lines_ride_the_disc_that_states_them(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray)</b><br>* The Film<br>"
+                        "Audio commentary by Casey Mercer<br>"
+                        "Text Commentary by Robin Vale<br>"
+                        "Gag Reel (5:27)<br>"),
+        ]))
+        release = film.releases[0]
+        assert release.commentaries == []
+        disc = release.discs[0]
+        assert [c.title for c in disc.commentaries] == [
+            "Audio commentary by Casey Mercer",
+            "Text Commentary by Robin Vale",
+        ]
+        assert [f.title for f in disc.features] == ["Gag Reel"]
+
+    def test_commentaries_section_wins_and_rides_a_single_disc(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Commentaries:", "Audio commentary by Casey Mercer"),
+            ("Extras:", "<b>DISC ONE (Blu-ray)</b><br>* The Film<br>"
+                        "Audio commentary by Casey Mercer<br>Gag Reel (5:27)<br>"),
+        ]))
+        release = film.releases[0]
+        # The section wins: the Extras commentary line stays a listed feature, and the
+        # section's own entry rides the disc — a single disc is the whole release.
+        assert release.commentaries == []
+        assert [c.title for c in release.discs[0].commentaries] == ["Audio commentary by Casey Mercer"]
+        assert [f.title for f in release.discs[0].features] == [
+            "Audio commentary by Casey Mercer",
+            "Gag Reel",
+        ]
+
+    def test_a_multi_disc_sections_entries_stand_on_the_release(self):
+        # The section states no discs: with more than one disc there is none to attribute
+        # the entries to, and they stand on the release.
+        film = parse_film_page(_film_page_with_sections([
+            ("Commentaries:", "Audio commentary by Casey Mercer"),
+            ("Extras:", "<b>DISC ONE (Blu-ray)</b><br>* The Film<br>Gag Reel (5:27)<br>"
+                        "<b>DISC TWO (Blu-ray)</b><br>* The Film<br>"),
+        ]))
+        release = film.releases[0]
+        assert [c.title for c in release.commentaries] == ["Audio commentary by Casey Mercer"]
+        assert release.discs[0].commentaries == []
+        assert release.discs[1].commentaries == []
+
+    def test_bonus_commentary_note_stays_a_feature(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray)</b><br>* The Film<br>"
+                        "Alternate Ending (with optional commentary by Casey Mercer)<br>"
+                        "Gag Reel (5:27)<br>"),
+        ]))
+        release = film.releases[0]
+        assert release.commentaries == []
+        assert release.discs[0].commentaries == []
+        assert [f.title for f in release.discs[0].features] == [
+            "Alternate Ending (with optional commentary by Casey Mercer)",
+            "Gag Reel",
+        ]
+
+    def test_each_disc_keeps_the_commentaries_it_states(self):
+        """A collection states other works' commentaries on its non-film discs and the
+        work's own on its film disc: each disc keeps its own, so the attribution survives."""
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray)</b><br>"
+                        "Audio commentary by Ash Lindqvist<br>"
+                        "<b>DISC TWO (Blu-ray)</b><br>* The Film<br>"
+                        "Audio commentary by Casey Mercer<br>Gag Reel (5:27)<br>"),
+        ]))
+        release = film.releases[0]
+        assert release.commentaries == []
+        assert [c.title for c in release.discs[0].commentaries] == ["Audio commentary by Ash Lindqvist"]
+        assert release.discs[0].features == []
+        assert [c.title for c in release.discs[1].commentaries] == ["Audio commentary by Casey Mercer"]
+        assert [f.title for f in release.discs[1].features] == ["Gag Reel"]
+
+    def test_no_film_disc_stating_leaves_each_disc_with_its_own(self):
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray)</b><br>Gag Reel (5:27)<br>"
+                        "<b>DISC TWO (Blu-ray)</b><br>Audio commentary by Casey Mercer<br>"),
+        ]))
+        release = film.releases[0]
+        assert release.commentaries == []
+        assert [f.title for f in release.discs[0].features] == ["Gag Reel"]
+        assert release.discs[0].commentaries == []
+        assert [c.title for c in release.discs[1].commentaries] == ["Audio commentary by Casey Mercer"]
+        assert release.discs[1].features == []
+
+    def test_combo_repeats_stay_on_each_disc(self):
+        """When a combo's discs state the same commentary, each disc keeps its own copy:
+        which disc carries it is the page's own attribution, and deduping would erase it."""
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray 4K)</b><br>* The Film<br>"
+                        "Audio commentary by Casey Mercer<br>"
+                        "<b>DISC TWO (Blu-ray)</b><br>* The Film<br>"
+                        "Audio commentary by Casey Mercer<br>Gag Reel (5:27)<br>"),
+        ]))
+        release = film.releases[0]
+        assert release.commentaries == []
+        assert [c.title for c in release.discs[0].commentaries] == ["Audio commentary by Casey Mercer"]
+        assert release.discs[0].features == []
+        assert [c.title for c in release.discs[1].commentaries] == ["Audio commentary by Casey Mercer"]
+        assert [f.title for f in release.discs[1].features] == ["Gag Reel"]
+
+    def test_combo_states_the_commentary_on_one_disc_only(self):
+        """Combos often state the commentary on only one disc — the 4K lists none and
+        the Blu-ray does: the disc that states none carries none."""
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray 4K)</b><br>* The Film<br>"
+                        "Gag Reel (5:27)<br>"
+                        "<b>DISC TWO (Blu-ray)</b><br>* The Film<br>"
+                        "Audio commentary by Casey Mercer<br>"),
+        ]))
+        release = film.releases[0]
+        assert release.commentaries == []
+        assert release.discs[0].commentaries == []
+        assert [f.title for f in release.discs[0].features] == ["Gag Reel"]
+        assert [c.title for c in release.discs[1].commentaries] == ["Audio commentary by Casey Mercer"]
+        assert release.discs[1].features == []
+
+    def test_combo_discs_stating_different_commentaries_keep_their_own(self):
+        """A combo's discs can state different commentaries: each disc keeps its own,
+        so a rip of either disc sees only what it carries."""
+        film = parse_film_page(_film_page_with_sections([
+            ("Extras:", "<b>DISC ONE (Blu-ray 4K)</b><br>* The Film<br>"
+                        "Audio commentary by Casey Mercer<br>"
+                        "<b>DISC TWO (Blu-ray)</b><br>* The Film<br>"
+                        "Audio commentary by Robin Vale<br>Gag Reel (5:27)<br>"),
+        ]))
+        release = film.releases[0]
+        assert release.commentaries == []
+        assert [c.title for c in release.discs[0].commentaries] == ["Audio commentary by Casey Mercer"]
+        assert release.discs[0].features == []
+        assert [c.title for c in release.discs[1].commentaries] == ["Audio commentary by Robin Vale"]
+        assert [f.title for f in release.discs[1].features] == ["Gag Reel"]
+
+
+# ---------------------------------------------------------------------------
 # parse_search_results
 # ---------------------------------------------------------------------------
 
@@ -894,3 +1213,151 @@ class TestParseSearchResults:
         Found 0 result(s).</body></html>"""
         results = parse_search_results(html)
         assert results == []
+
+
+# ---------------------------------------------------------------------------
+# parse_film_page  -- the CUTS section
+# ---------------------------------------------------------------------------
+
+
+def _film_page_with_cuts(release_headers, cuts_lines):
+    """Minimal film page with the given release ``<h3>``s in the table, then the page-level
+    CUTS section carrying the given lines."""
+    rows = "\n".join(f'<tr><td><ul class="dvd"><h3>{header}</h3></ul></td></tr>' for header in release_headers)
+    items = "\n".join(f"<li>{line}</li>" for line in cuts_lines)
+    return f"""<html><body>
+<h2>Example Film (2009) (Blu-ray)</h2>
+<table border="0" align="center">
+{rows}
+</table>
+<ul class="dvd">
+<li><div class="label">&nbsp;</div><div class="description">
+<h3>CUTS:</h3><ul style="margin-top:0;margin-bottom:2em">{items}</ul>
+</div></li>
+</ul>
+</body></html>"""
+
+
+class TestParseCutsSection:
+    """The page-level CUTS section: one line per release, tied to its release by the release's
+    words, each stated cut carrying the runtime the section gives it."""
+
+    def test_the_stated_cuts_ride_the_release_they_are_worded_for(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes the theatrical "
+             "cut (109:56) and the director's cut (113:21)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("theatrical cut", 6596),
+            ("director's cut", 6801),
+        ]
+
+    def test_a_bare_release_runtime_names_no_cut(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts (116:30)."],
+        ))
+        assert film.releases[0].cuts == []
+
+    def test_a_single_stated_cut(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - Theatrical Cut (135:58)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Cut", 8158),
+        ]
+
+    def test_every_runtime_parenthesis_contributes_its_name_phrase(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes The Final Cut "
+             "in 4K (117:31), as well as the following cuts in 1080p: The Final Cut (117:36), "
+             "the US theatrical version (117:16), the International theatrical version "
+             "(117:25), the Director's Cut (116:34) and a Workprint version (110:05)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Final Cut in 4K", 7051),
+            ("Final Cut", 7056),
+            ("US theatrical version", 7036),
+            ("International theatrical version", 7045),
+            ("Director's Cut", 6994),
+            ("Workprint version", 6605),
+        ]
+
+    def test_a_closing_paren_and_a_joining_word_bound_a_name(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes the Theatrical "
+             "Version (147:11) the Redux Version (196:03), and the Final Cut (181:58)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Version", 8831),
+            ("Redux Version", 11763),
+            ("Final Cut", 10918),
+        ]
+
+    def test_two_joining_words_together_still_bound_a_name(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example Blu-ray ALL America- Example Pictures - No cuts - includes the Theatrical "
+             "Cut (136:03) and with the Alternate Ending (141:33)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Cut", 8163),
+            ("Alternate Ending", 8493),
+        ]
+
+    def test_the_edition_position_in_the_words_does_not_matter(self):
+        # The release name carries the edition last (the header builder appends it); the
+        # section's line carries it mid-prefix. The words alone tie the two.
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures <i>Special Edition</i>"],
+            ["Example Blu-ray ALL Special Edition  America- Example Pictures - No cuts - "
+             "The Final Cut (117:31)."],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Final Cut", 7051),
+        ]
+
+    def test_a_line_worded_for_no_release_is_dropped(self):
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            ["Example DVD ALL France- Other Pictures - No cuts - Theatrical Cut (100:00)."],
+        ))
+        assert film.releases[0].cuts == []
+
+    def test_releases_sharing_their_words_take_lines_in_page_order(self):
+        film = parse_film_page(_film_page_with_cuts(
+            [
+                '<a name="1">Example Blu-ray America- Example Pictures</a> '
+                '<span class="disc-release-year">[2010 Release]</span>',
+                '<a name="2">Example Blu-ray America- Example Pictures</a> '
+                '<span class="disc-release-year">[2015 Release]</span>',
+            ],
+            [
+                "Example Blu-ray America- Example Pictures - No cuts - Theatrical Cut (100:00).",
+                "Example Blu-ray America- Example Pictures - No cuts - Extended Cut (120:00).",
+            ],
+        ))
+        assert [c.name for c in film.releases[0].cuts] == ["Theatrical Cut"]
+        assert [c.name for c in film.releases[1].cuts] == ["Extended Cut"]
+
+    def test_a_censored_line_is_skipped_without_breaking_the_release(self):
+        # A "Cuts:" desc lists deleted scenes, whose runtimes name the scenes, not cut
+        # versions; the line is dropped and the release's other lines still tie.
+        film = parse_film_page(_film_page_with_cuts(
+            ["Example Blu-ray ALL America- Example Pictures"],
+            [
+                "Example Blu-ray ALL America- Example Pictures - Cuts: 1 scene deleted (2:43).",
+                "Example Blu-ray ALL America- Example Pictures - No cuts - Theatrical Cut (135:58).",
+            ],
+        ))
+        assert [(c.name, c.runtime_seconds) for c in film.releases[0].cuts] == [
+            ("Theatrical Cut", 8158),
+        ]
+
+    def test_a_page_without_the_section_states_no_cuts(self):
+        film = parse_film_page(_film_page_with_sections([]))
+        assert film.releases[0].cuts == []
