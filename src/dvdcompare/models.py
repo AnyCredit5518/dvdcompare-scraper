@@ -9,6 +9,10 @@ class Feature:
 
     title: str
     runtime_seconds: int | None = None
+    # A "+"-joined runtime list — "(2:43 + 18:15)" — names one entry whose parts the
+    # disc carries as separate titles. Populated only for such entries; runtime_seconds
+    # stays None then (no sum, no first-part pick).
+    runtime_parts_seconds: list[int] = field(default_factory=list)
     feature_type: str | None = None
     year: int | None = None
     technical_notes: str | None = None

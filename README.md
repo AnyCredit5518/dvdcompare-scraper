@@ -85,7 +85,7 @@ dvdcompare --id 67210 --json | ConvertFrom-Json | ForEach-Object {
 - `FilmComparison`: top-level object with title, year, format, director, IMDB info, and a list of `Release` objects.
 - `Release`: a regional release with name (e.g. "Blu-ray ALL America - BBC"), year, and a list of `Disc` objects.
 - `Disc`: a single disc with number, format (e.g. "Blu-ray 4K"), and a list of `Feature` objects.
-- `Feature`: a bonus feature with title, runtime, type, year, technical notes, play-all flag, and optional children (for grouped features like "Making Of" collections or episode groups).
+- `Feature`: a bonus feature with title, runtime, type, year, technical notes, play-all flag, and optional children (for grouped features like "Making Of" collections or episode groups). A "+"-joined runtime — "(2:43 + 18:15)" — arrives as `runtime_parts_seconds`, the parts the disc carries as separate titles, with `runtime_seconds` left `None`.
 
 ## Tests
 

@@ -824,6 +824,60 @@ class TestParseFilmPagePlanetEarthDiscs:
 
 
 # ---------------------------------------------------------------------------
+# parse_feature_line  -- "+"-joined multi-runtime entries
+# ---------------------------------------------------------------------------
+
+
+class TestParseFeatureLineMultiRuntime:
+    def test_plus_joined_runtimes_become_parts(self):
+        f = parse_feature_line(
+            "Photo Gallery with Audio Introduction by Photographer Neal Preston (2:43 + 18:15)"
+        )
+        assert f.title == "Photo Gallery with Audio Introduction by Photographer Neal Preston"
+        assert f.runtime_seconds is None
+        assert f.runtime_parts_seconds == [2 * 60 + 43, 18 * 60 + 15]
+
+    def test_three_parts(self):
+        f = parse_feature_line("Gallery (1:00 + 2:00 + 3:00)")
+        assert f.title == "Gallery"
+        assert f.runtime_parts_seconds == [60, 120, 180]
+
+    def test_mixed_units(self):
+        f = parse_feature_line("Gallery (2:43 + 18 mins)")
+        assert f.runtime_parts_seconds == [2 * 60 + 43, 18 * 60]
+
+    def test_h_mm_ss_part(self):
+        f = parse_feature_line("Gallery (1:30:00 + 2:43)")
+        assert f.runtime_parts_seconds == [5400, 2 * 60 + 43]
+
+    def test_single_runtime_has_no_parts(self):
+        f = parse_feature_line("Teaser (1:11)")
+        assert f.runtime_seconds == 71
+        assert f.runtime_parts_seconds == []
+
+    def test_parts_entry_with_quoted_title_year_and_type(self):
+        f = parse_feature_line('"Gallery" 2001 featurette (2:43 + 18:15)')
+        assert f.title == "Gallery"
+        assert f.year == 2001
+        assert f.feature_type == "featurette"
+        assert f.runtime_parts_seconds == [163, 1095]
+
+    def test_grouped_entry_among_flat_extras(self):
+        """The fid 31379 shape: a flat combined entry among flat lines; siblings untouched."""
+        html = (
+            "<b>DISC ONE (Blu-ray)</b><br>"
+            "Photo Gallery with Audio Introduction (2:43 + 18:15)<br>"
+            "Mask Test (3:23)<br>"
+        )
+        discs = parse_extras(html)
+        entry = discs[0].features[0]
+        assert entry.title == "Photo Gallery with Audio Introduction"
+        assert entry.runtime_parts_seconds == [163, 1095]
+        assert entry.runtime_seconds is None
+        assert discs[0].features[1].title == "Mask Test"
+
+
+# ---------------------------------------------------------------------------
 # parse_search_results
 # ---------------------------------------------------------------------------
 
