@@ -93,6 +93,43 @@ class TestParseFeatureLine:
         assert f.year == 2023
         assert f.feature_type == "interviews"
 
+    def test_runtime_with_trailing_annotation(self):
+        f = parse_feature_line("Theatrical Trailer (2:17, SD)")
+        assert f.title == "Theatrical Trailer"
+        assert f.runtime_seconds == 2 * 60 + 17
+        assert f.technical_notes == "SD"
+
+    def test_annotated_runtime_keeps_year_and_type(self):
+        f = parse_feature_line('"Making Of" 2006 featurette (16:04, SD)')
+        assert f.title == "Making Of"
+        assert f.year == 2006
+        assert f.feature_type == "featurette"
+        assert f.runtime_seconds == 16 * 60 + 4
+        assert f.technical_notes == "SD"
+
+    def test_annotation_joins_the_bracketed_notes(self):
+        f = parse_feature_line("Interviews (34:46, SD) [1080i/60]")
+        assert f.runtime_seconds == 34 * 60 + 46
+        assert f.technical_notes == "1080i/60; SD"
+
+    def test_semicolon_annotation_on_joined_parts(self):
+        f = parse_feature_line("Gallery (2:43 + 18:15; SD)")
+        assert f.runtime_seconds is None
+        assert f.runtime_parts_seconds == [2 * 60 + 43, 18 * 60 + 15]
+        assert f.technical_notes == "SD"
+
+    def test_commentary_annotation_leaves_the_parenthesis(self):
+        """Commentary and Play All wording is read by the layers handling it: the parenthesis stands."""
+        f = parse_feature_line("Alternate Ending (29:45, with optional commentary by Director)")
+        assert f.title == "Alternate Ending (29:45, with optional commentary by Director)"
+        assert f.runtime_seconds is None
+
+    def test_play_all_annotation_leaves_the_parenthesis(self):
+        f = parse_feature_line("Episodes (154:35, with Play All option)")
+        assert f.title == "Episodes (154:35, with Play All option)"
+        assert f.runtime_seconds is None
+        assert not f.is_play_all
+
     def test_unquoted_play_all(self):
         f = parse_feature_line("Trailers (Play All - 14:11):")
         assert f.title == "Trailers"
